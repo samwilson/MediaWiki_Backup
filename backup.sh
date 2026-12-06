@@ -21,7 +21,8 @@
 ################################################################################
 ## Output command usage
 function usage {
-    local NAME=$(basename $0)
+    local NAME
+    NAME=$(basename -- "$0") || return $?
     echo "Usage: $NAME -d dir -w dir [-s] [-p prefix] [-f] [-c]"
     echo "       -d <dir>    Path to the desination backup directory. Required."
     echo "       -w <dir>    Path to the wiki installation directory. Required."
@@ -48,6 +49,7 @@ function get_options {
             s) SINGLE_ARCHIVE=true;;
             p) PREFIX=$OPTARG;;
             f) DEREFERENCE_IMG=true;;
+            *) usage; exit 1;;
         esac
     done
 
@@ -60,7 +62,7 @@ function get_options {
         echo "No LocalSettings.php found in $INSTALL_DIR" 1>&2
         exit 1;
     fi
-    INSTALL_DIR=$(cd $INSTALL_DIR; pwd -P)
+    INSTALL_DIR=$(cd "$INSTALL_DIR" && pwd -P) || exit 1
     echo "Backing up wiki installed in $INSTALL_DIR"
 
     ## Check backup destination directory
@@ -69,19 +71,28 @@ function get_options {
         usage; exit 1;
     fi
     if [ ! -d "$BACKUP_DIR" ]; then
-        mkdir --parents $BACKUP_DIR;
+        mkdir --parents -- "$BACKUP_DIR";
         if [ ! -d "$BACKUP_DIR" ]; then
             echo -n "Backup directory $BACKUP_DIR does not exist" 1>&2
             echo " and could not be created" 1>&2
             exit 1;
         fi
     fi
-    BACKUP_DIR=$(cd "$BACKUP_DIR"; pwd -P)
+    BACKUP_DIR=$(cd "$BACKUP_DIR" && pwd -P) || exit 1
     echo "Backing up to $BACKUP_DIR"
 
     ## Check and set the archive name prefix
     if [ -z "$PREFIX" ]; then
         PREFIX=$(date +%Y-%m-%d)
+    fi
+    if [[ "$PREFIX" == */* || "$PREFIX" == "." || "$PREFIX" == ".." ]]; then
+        echo "The archive prefix must be a filename, not a path" >&2
+        exit 1
+    fi
+    if [ "$COMPLETE" = true ] &&
+        [[ "$BACKUP_DIR" == "$INSTALL_DIR" || "$BACKUP_DIR" == "$INSTALL_DIR/"* ]]; then
+        echo "Complete backups must be stored outside the wiki installation" >&2
+        exit 1
     fi
 
     ## Check whether a single archive file should be created
@@ -112,13 +123,17 @@ function get_localsettings_vars {
     DB_NAME=$(grep '^\$wgDBname' "$LOCALSETTINGS"  | cut -d\" -f2)
     DB_USER=$(grep '^\$wgDBuser' "$LOCALSETTINGS"  | cut -d\" -f2)
     DB_PASS=$(grep '^\$wgDBpassword' "$LOCALSETTINGS"  | cut -d\" -f2)
+    if [ -z "$DB_HOST" ] || [ -z "$DB_NAME" ] || [ -z "$DB_USER" ]; then
+        echo "Unable to read required database settings from $LOCALSETTINGS" >&2
+        return 1
+    fi
     echo "Logging in to MySQL as $DB_USER to $DB_HOST to backup $DB_NAME"
 
     # Try to extract default character set from LocalSettings.php
     # but default to binary
     DBTableOptions=$(grep '$wgDBTableOptions' "$LOCALSETTINGS")
-    DB_CHARSET=$(echo $DBTableOptions | sed -E 's/.*CHARSET=([^"]*).*/\1/')
-    if [ -z $DB_CHARSET ]; then
+    DB_CHARSET=$(printf '%s\n' "$DBTableOptions" | sed -nE 's/.*CHARSET=([^ ;"]+).*/\1/p')
+    if [ -z "$DB_CHARSET" ]; then
         DB_CHARSET="binary"
     fi
 
@@ -138,27 +153,38 @@ function toggle_read_only {
     fi
 
     # Verify if it is already read only
-    grep "$MSG" "$LOCALSETTINGS" > /dev/null
+    local PRESENT
+    grep -Fx "$MSG" "$LOCALSETTINGS" > /dev/null
     PRESENT=$?
+    if [ "$PRESENT" -gt 1 ]; then
+        return "$PRESENT"
+    fi
 
-    if [ $1 == "ON" ]; then
+    if [ "$1" == "ON" ]; then
         if [ $PRESENT -ne 0 ]; then
             echo "Entering read-only mode"
+            BACKUP_READ_ONLY_ADDED=true
             grep "?>" "$LOCALSETTINGS" > /dev/null
-            if [ $? -eq 0 ];
+            PRESENT=$?
+            if [ "$PRESENT" -gt 1 ]; then
+                return "$PRESENT"
+            fi
+            if [ "$PRESENT" -eq 0 ];
             then
-                sed -i "s/?>/\n$MSG/ig" "$LOCALSETTINGS"
+                sed -i "s/?>/\n$MSG\n?>/g" "$LOCALSETTINGS" || return $?
             else
-                echo "$MSG" >> "$LOCALSETTINGS"
+                if ! printf '%s\n' "$MSG" >> "$LOCALSETTINGS"; then
+                    return 1
+                fi
             fi 
         else
             echo "Already in read-only mode"
         fi
-    elif [ $1 == "OFF" ]; then
+    elif [ "$1" == "OFF" ]; then
         # Remove read-only message
         if [ $PRESENT -eq 0 ]; then 
             echo "Returning to write mode"
-            sed -i "s/$MSG//ig" "$LOCALSETTINGS"
+            sed -i '/^\$wgReadOnly = '\''Backup in progress\.'\'';$/d' "$LOCALSETTINGS" || return $?
         else
             echo "Already in write mode"
         fi
@@ -172,21 +198,21 @@ function export_sql {
     SQLFILE=$BACKUP_PREFIX"-database_$DB_CHARSET.sql.gz"
     echo "Dumping database to $SQLFILE"
     nice -n 19 mysqldump --single-transaction \
-        --default-character-set=$DB_CHARSET \
-        --host=$DB_HOST \
-        --user=$DB_USER \
-        --password=$DB_PASS \
+        --default-character-set="$DB_CHARSET" \
+        --host="$DB_HOST" \
+        --user="$DB_USER" \
+        --password="$DB_PASS" \
         --no-tablespaces \
-        $DB_NAME | gzip -9 > $SQLFILE
+        "$DB_NAME" | gzip -9 > "$SQLFILE"
 
     # Ensure dump worked
     MySQL_RET_CODE=$?
     if [ $MySQL_RET_CODE -ne 0 ]; then
         ERR_NUM=3
         echo "MySQL Dump failed! (return code of MySQL: $MySQL_RET_CODE)" 1>&2
-        exit $ERR_NUM
+        return "$ERR_NUM"
     fi
-    RUNNING_FILES="$RUNNING_FILES $SQLFILE"
+    RUNNING_FILES+=("$SQLFILE")
 }
 
 ################################################################################
@@ -195,17 +221,18 @@ function export_sql {
 function export_xml {
     XML_DUMP=$BACKUP_PREFIX"-pages.xml.gz"
     echo "Exporting XML to $XML_DUMP"
-    cd "$INSTALL_DIR/maintenance"
+    cd "$INSTALL_DIR/maintenance" || return $?
     ## Make sure PHP is found.
     if hash php 2>/dev/null; then
         php -d error_reporting=E_ERROR dumpBackup.php \
             --conf="$INSTALL_DIR/LocalSettings.php" \
             --quiet --full --logs --uploads \
-            | gzip -9 > "$XML_DUMP"
+            | gzip -9 > "$XML_DUMP" || return $?
 
-        RUNNING_FILES="$RUNNING_FILES $XML_DUMP"
+        RUNNING_FILES+=("$XML_DUMP")
     else
         echo "Error: Unable to find PHP; not exporting XML" 1>&2
+        return 1
     fi
 }
 
@@ -214,7 +241,7 @@ function export_xml {
 function export_images {
     IMG_BACKUP=$BACKUP_PREFIX"-images.tar.gz"
     echo "Compressing images to $IMG_BACKUP"
-    if [ -z "$DEREFERENCE_IMG" -a -h "$INSTALL_DIR/images" ]; then
+    if [ -z "$DEREFERENCE_IMG" ] && [ -h "$INSTALL_DIR/images" ]; then
         (>&2 echo "Warning: images directory is a symlink, but you have not elected to follow symlinks")
     fi
     if [ "$DEREFERENCE_IMG" = true ]; then
@@ -222,9 +249,9 @@ function export_images {
     else
         DEREF=""
     fi
-    cd "$INSTALL_DIR"
-    tar --create --exclude-vcs $DEREF --gzip --file "$IMG_BACKUP" images
-    RUNNING_FILES="$RUNNING_FILES $IMG_BACKUP"
+    cd "$INSTALL_DIR" || return $?
+    tar --create --exclude-vcs $DEREF --gzip --file "$IMG_BACKUP" images || return $?
+    RUNNING_FILES+=("$IMG_BACKUP")
 }
 
 
@@ -233,8 +260,8 @@ function export_images {
 function export_filesystem {
     FS_BACKUP=$BACKUP_PREFIX"-filesystem.tar.gz"
     echo "Compressing install directory to $FS_BACKUP"
-    tar --exclude-vcs -czhf "$FS_BACKUP" -C $INSTALL_DIR .
-    RUNNING_FILES="$RUNNING_FILES $FS_BACKUP"
+    tar --exclude-vcs -czhf "$FS_BACKUP" -C "$INSTALL_DIR" . || return $?
+    RUNNING_FILES+=("$FS_BACKUP")
 }
 
 
@@ -244,39 +271,80 @@ function combine_archives {
     FULL_ARCHIVE=$BACKUP_PREFIX"-mediawiki_backup.tar.gz"
     echo "Consolidating backups into $FULL_ARCHIVE"
     # The --transform option is responsible for keeping the basename only
-    tar -zcf "$FULL_ARCHIVE" $RUNNING_FILES --remove-files --transform='s|.*/||'
+    tar -zcf "$FULL_ARCHIVE" "${RUNNING_FILES[@]}" --transform='s|.*/||' || return $?
+    RUNNING_FILES=("$FULL_ARCHIVE")
 }
 
+function run_step {
+    local DESCRIPTION=$1 STATUS
+    shift
+    "$@"
+    STATUS=$?
+    if [ "$STATUS" -ne 0 ]; then
+        echo "$DESCRIPTION failed (exit code $STATUS)" >&2
+    fi
+    return "$STATUS"
+}
+
+function cleanup_backup {
+    local STATUS=$?
+    trap - EXIT
+    if [ "$BACKUP_READ_ONLY_ADDED" = true ]; then
+        run_step "Restoring write mode" toggle_read_only OFF || STATUS=1
+    fi
+    if [ -n "$STAGING_DIR" ]; then
+        run_step "Removing temporary backup files" rm -r -- "$STAGING_DIR" || STATUS=1
+    fi
+    exit "$STATUS"
+}
+
+function publish_backup {
+    local FILE
+    for FILE in "${RUNNING_FILES[@]}"; do
+        mv -T -- "$FILE" "$BACKUP_DIR/${FILE##*/}" || return $?
+    done
+}
 
 ################################################################################
 ## Main
 
-if [[ "$BASH_SOURCE" == "$0" ]];then
+if [[ "${BASH_SOURCE[0]}" == "$0" ]];then
 
 # Preparation
-get_options $@
-get_localsettings_vars
-toggle_read_only ON
+set -o pipefail
+get_options "$@"
+STAGING_DIR=
+BACKUP_READ_ONLY_ADDED=false
+trap cleanup_backup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+STAGING_DIR=$(mktemp -d "$BACKUP_DIR/.mediawiki-backup.XXXXXXXX") || exit 1
+run_step "Reading wiki settings" get_localsettings_vars || exit $?
+run_step "Enabling read-only mode" toggle_read_only ON || exit $?
 
 # Exports
-RUNNING_FILES=
-BACKUP_PREFIX=$BACKUP_DIR/$PREFIX
-export_sql
-export_xml
+RUNNING_FILES=()
+BACKUP_PREFIX=$STAGING_DIR/$PREFIX
+run_step "SQL export" export_sql || exit $?
+run_step "XML export" export_xml || exit $?
 
 # Exports files from the installation directory. Which files are exported 
 # depends on the command line arguments.
 if [ "$COMPLETE" = true ]; then
-    export_filesystem
+    run_step "Filesystem export" export_filesystem || exit $?
 else
-    export_images
+    run_step "Images export" export_images || exit $?
 fi
 
-toggle_read_only OFF
+if [ "$BACKUP_READ_ONLY_ADDED" = true ]; then
+    run_step "Restoring write mode" toggle_read_only OFF || exit $?
+    BACKUP_READ_ONLY_ADDED=false
+fi
 
 if [ "$SINGLE_ARCHIVE" = true ]; then
-    combine_archives
+    run_step "Combining archives" combine_archives || exit $?
 fi
+run_step "Publishing backup files" publish_backup || exit $?
 
 fi #End sourcing guard
 
